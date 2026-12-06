@@ -905,8 +905,8 @@ export class AllocationManager {
       : this.network.transactionManager.findEvent(
           'AllocationCreated',
           this.network.contracts.SubgraphService.interface,
-          'indexer',
-          this.network.specification.indexerOptions.address,
+          'subgraphDeploymentId',
+          subgraphDeployment.bytes32,
           receipt,
           logger,
         )
@@ -920,7 +920,9 @@ export class AllocationManager {
       allocation: isLegacy
         ? createAllocationEventLogs.allocationID
         : createAllocationEventLogs.allocationId,
-      deployment: createAllocationEventLogs.subgraphDeploymentID,
+      deployment: isLegacy
+        ? createAllocationEventLogs.subgraphDeploymentID
+        : createAllocationEventLogs.subgraphDeploymentId,
       epoch: isLegacy
         ? createAllocationEventLogs.epoch.toString()
         : createAllocationEventLogs.currentEpoch.toString(),
@@ -1831,8 +1833,12 @@ export class AllocationManager {
     // We could have one receipt per contract (Horizon Staking and Subgraph Service) so we need to check both targets
     let closeAllocationEventLogs: Result | undefined
     let createAllocationEventLogs: Result | undefined
+    // Legacy events name the field allocationID, Subgraph Service events name it allocationId
+    let closedAllocationID: string | undefined
+    let createdAllocationID: string | undefined
     let subgraphDeploymentID: SubgraphDeploymentID | undefined
     let rewardsAssigned = 0n
+    const subgraphServiceReceipts: TransactionReceipt[] = []
     for (const receipt of receipts) {
       // Staking contract
       if (receipt.to === this.network.contracts.HorizonStaking.target) {
@@ -1847,6 +1853,7 @@ export class AllocationManager {
 
         if (stakingCloseAllocationEventLogs !== undefined) {
           closeAllocationEventLogs = stakingCloseAllocationEventLogs
+          closedAllocationID = stakingCloseAllocationEventLogs.allocationID
 
           const rewardsEventLogs = this.network.transactionManager.findEvent(
             isHorizon ? 'HorizonRewardsAssigned' : 'RewardsAssigned',
@@ -1877,6 +1884,7 @@ export class AllocationManager {
 
           if (stakingCreateAllocationEventLogs !== undefined) {
             createAllocationEventLogs = stakingCreateAllocationEventLogs
+            createdAllocationID = stakingCreateAllocationEventLogs.allocationID
           }
         }
       }
@@ -1897,6 +1905,7 @@ export class AllocationManager {
           )
         if (subgraphServiceCloseAllocationEventLogs !== undefined) {
           closeAllocationEventLogs = subgraphServiceCloseAllocationEventLogs
+          closedAllocationID = subgraphServiceCloseAllocationEventLogs.allocationId
 
           const rewardsEventLogs = this.network.transactionManager.findEvent(
             'IndexingRewardsCollected',
@@ -1915,30 +1924,41 @@ export class AllocationManager {
           )
         }
 
+        subgraphServiceReceipts.push(receipt)
+      }
+    }
+
+    // A multicall can create several allocations, so match the new allocation on the
+    // deployment of the closed one. This runs after all receipts are read because the
+    // close event can be in a staking contract receipt when a legacy allocation is
+    // reallocated, and that receipt is not guaranteed to come first.
+    if (subgraphDeploymentID !== undefined) {
+      for (const receipt of subgraphServiceReceipts) {
         const subgraphServiceCreateAllocationEventLogs =
           this.network.transactionManager.findEvent(
             'AllocationCreated',
             this.network.contracts.SubgraphService.interface,
-            'indexer',
-            this.network.specification.indexerOptions.address,
+            'subgraphDeploymentId',
+            subgraphDeploymentID.bytes32,
             receipt,
             logger,
           )
         if (subgraphServiceCreateAllocationEventLogs !== undefined) {
           createAllocationEventLogs = subgraphServiceCreateAllocationEventLogs
+          createdAllocationID = subgraphServiceCreateAllocationEventLogs.allocationId
         }
       }
     }
 
     // Make sure we found all the data we need from the receipts events
-    if (closeAllocationEventLogs === undefined) {
+    if (closeAllocationEventLogs === undefined || closedAllocationID === undefined) {
       throw indexerError(
         IndexerErrorCode.IE015,
         `Allocation close transaction was never successfully mined`,
       )
     }
 
-    if (createAllocationEventLogs === undefined) {
+    if (createAllocationEventLogs === undefined || createdAllocationID === undefined) {
       throw indexerError(
         IndexerErrorCode.IE014,
         `Allocation create transaction was never mined`,
@@ -1963,14 +1983,14 @@ export class AllocationManager {
       closedAllocation: allocationID,
       closedAllocationStakeGRT: formatGRT(closeAllocationEventLogs.tokens),
       indexingRewardsCollected: formatGRT(rewardsAssigned),
-      createdAllocation: createAllocationEventLogs.allocationID,
+      createdAllocation: createdAllocationID,
       createdAllocationStakeGRT: formatGRT(createAllocationEventLogs.tokens),
       indexer: createAllocationEventLogs.indexer,
       transactions: receipts.map((receipt) => receipt.hash),
     })
 
     logger.info('Identifying receipts worth collecting', {
-      allocation: closeAllocationEventLogs.allocationID,
+      allocation: closedAllocationID,
     })
     const allocation = await this.network.networkMonitor.allocation(allocationID)
 
@@ -1995,9 +2015,9 @@ export class AllocationManager {
       type: 'reallocate',
       transactionID: receipts[0].hash,
       secondTransactionID: receipts.length > 1 ? receipts[1].hash : undefined,
-      closedAllocation: closeAllocationEventLogs.allocationID,
+      closedAllocation: closedAllocationID,
       indexingRewardsCollected: formatGRT(rewardsAssigned),
-      createdAllocation: createAllocationEventLogs.allocationID,
+      createdAllocation: createdAllocationID,
       createdAllocationStake: formatGRT(createAllocationEventLogs.tokens),
       protocolNetwork: this.network.specification.networkIdentifier,
     }
