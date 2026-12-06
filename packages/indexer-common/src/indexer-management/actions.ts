@@ -5,6 +5,7 @@ import {
   ActionParams,
   ActionStatus,
   ActionUpdateInput,
+  Allocation,
   AllocationManager,
   AllocationManagementMode,
   AllocationResult,
@@ -77,7 +78,7 @@ export class ActionManager {
 
     // In auto management mode the worker will execute the batch if:
     // 1) Number of approved actions >= minimum batch size
-    // or 2) Oldest affected allocation will expiring after the current epoch
+    // or 2) Any affected allocation will be expiring after the current epoch
     if (
       network.specification.indexerOptions.allocationManagementMode ===
       AllocationManagementMode.AUTO
@@ -90,29 +91,31 @@ export class ActionManager {
       const affectedAllocations = (
         await network.networkMonitor.allocations(AllocationStatus.ACTIVE)
       ).filter((a) => approvedDeploymentIDs.includes(a.subgraphDeployment.id.ipfsHash))
-      let affectedAllocationExpiring = false
+      let expiringAllocation: Allocation | undefined
       if (affectedAllocations.length) {
         const maxAllocationDuration = await network.networkMonitor.maxAllocationDuration()
-
-        // affectedAllocations are ordered by creation time so use index 0 for oldest allocation to check expiration
         const currentEpoch = await network.networkMonitor.currentEpochNumber()
-        affectedAllocationExpiring =
-          currentEpoch >=
-          affectedAllocations[0].createdAtEpoch +
-            (affectedAllocations[0].isLegacy
-              ? maxAllocationDuration.legacy
-              : maxAllocationDuration.horizon)
+
+        // The network monitor returns allocations ordered by id, not by creation time,
+        // so check every affected allocation instead of assuming the first is the oldest
+        expiringAllocation = affectedAllocations.find(
+          (a) =>
+            currentEpoch >=
+            a.createdAtEpoch +
+              (a.isLegacy ? maxAllocationDuration.legacy : maxAllocationDuration.horizon),
+        )
       }
+      const affectedAllocationExpiring = expiringAllocation !== undefined
 
       logger.debug(
         'Auto allocation management executes the batch if at least one requirement is met',
         {
           currentBatchSize: approvedActions.length,
           meetsMinBatchSize,
-          oldestAffectedAllocationCreatedAtEpoch:
-            affectedAllocations[0]?.createdAtEpoch ??
-            'no action in the batch affects existing allocations',
-          oldestAffectedAllocationIsLegacy: affectedAllocations[0]?.isLegacy,
+          affectedAllocations: affectedAllocations.length,
+          expiringAllocation: expiringAllocation?.id,
+          expiringAllocationCreatedAtEpoch: expiringAllocation?.createdAtEpoch,
+          expiringAllocationIsLegacy: expiringAllocation?.isLegacy,
           affectedAllocationExpiring,
         },
       )
